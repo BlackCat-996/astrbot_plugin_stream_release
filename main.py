@@ -34,7 +34,7 @@ from astrbot.core.message.message_event_result import MessageChain
 from astrbot.core.platform.message_session import MessageSession
 
 PLUGIN_NAME = "astrbot_plugin_stream_release"
-PLUGIN_VERSION = "v1.7.3"
+PLUGIN_VERSION = "v1.7.4"
 
 REPOS: list[dict[str, Any]] = [
     {
@@ -299,6 +299,11 @@ class StreamReleaseMonitor(Star):
                         repos_state[repo] = new_tag
                         changed = True
 
+                try:
+                    report.extend(await self._process_pending_uploads(client))
+                except Exception as exc:  # noqa: BLE001
+                    self._log(f"处理待补传失败: {exc}")
+
             if baseline_mode_change:
                 state["mode"] = mode_now
                 changed = True
@@ -396,6 +401,7 @@ class StreamReleaseMonitor(Star):
         release_url: str,
         *,
         prerelease: bool,
+        queue_pending: bool = True,
     ) -> list[str]:
         if not self._upload_allowed(item, prerelease):
             return []
@@ -411,7 +417,9 @@ class StreamReleaseMonitor(Star):
             if not matched:
                 names = ", ".join(a["name"] for a in assets[:6]) or "（空）"
                 self._log(f"{repo} {tag} 没有匹配 {item['asset_regex']} 的资产，资产：{names}")
-                return ["⚠️ 该版本没有找到可上传的安装包（看看 Releases 页面）"]
+                if queue_pending and self._upload_allowed(item, prerelease):
+                    self._queue_pending(item, tag, release_url, prerelease)
+                return ["⚠️ 该版本没有找到可上传的安装包（资产可能还没传完，稍后会自动重试补传）"]
             asset = matched[0]
             size = await self._remote_size(client, asset["url"])
             if size and size > self.asset_max_mb * 1024 * 1024:
@@ -472,6 +480,79 @@ class StreamReleaseMonitor(Star):
         except Exception as exc:  # noqa: BLE001
             self._log(f"{repo} {tag} 安装包处理失败: {exc}")
             return [f"⚠️ 安装包处理失败：{exc}"]
+
+    def _queue_pending(
+        self, item: dict[str, Any], tag: str, release_url: str, prerelease: bool
+    ) -> None:
+        """资产在发布瞬间可能还没上传完：记入待补传队列，后续轮询自动重试。"""
+        state = self._load_state()
+        pending = state.get("pending_assets")
+        if not isinstance(pending, list):
+            pending = []
+            state["pending_assets"] = pending
+        for entry in pending:
+            if isinstance(entry, dict) and entry.get("repo") == item["repo"] and entry.get("tag") == tag:
+                return
+        pending.append({
+            "repo": item["repo"],
+            "label": item["label"],
+            "tag": tag,
+            "url": release_url,
+            "prerelease": bool(prerelease),
+            "attempts": 0,
+            "added": int(time.time()),
+        })
+        state["pending_assets"] = pending[-50:]
+        self._save_state(state)
+        self._log(f"{item['repo']} {tag} 资产暂时不可见，已加入待补传列表（之后自动重试）")
+
+    async def _process_pending_uploads(self, client: httpx.AsyncClient) -> list[str]:
+        state = self._load_state()
+        pending = state.get("pending_assets")
+        if not isinstance(pending, list) or not pending:
+            return []
+        item_by_repo = {item["repo"]: item for item in REPOS}
+        max_attempts = 48
+        ttl = 24 * 3600
+        now = time.time()
+        remain: list[dict[str, Any]] = []
+        report: list[str] = []
+        for entry in pending:
+            if not isinstance(entry, dict):
+                continue
+            item = item_by_repo.get(str(entry.get("repo") or ""))
+            tag = str(entry.get("tag") or "")
+            if item is None or not tag:
+                continue
+            added = float(entry.get("added") or now)
+            attempts = int(entry.get("attempts") or 0)
+            if attempts >= max_attempts or now - added > ttl:
+                self._log(f"{item['repo']} {tag} 待补传已超时/次数用尽，放弃")
+                report.append(f"{item['label']} {tag}: 补传放弃（资产一直缺失）")
+                continue
+            prerelease = bool(entry.get("prerelease"))
+            url = str(entry.get("url") or f"https://github.com/{item['repo']}/releases/tag/{urllib.parse.quote(tag, safe='')}")
+            if not self._upload_allowed(item, prerelease):
+                self._log(f"{item['repo']} {tag} 上传开关已关闭，移出待补传列表")
+                continue
+            try:
+                lines = await self._handle_asset(
+                    client, item, tag, url, prerelease=prerelease, queue_pending=False
+                )
+                if any(str(line).startswith("📦") for line in lines):
+                    self._log(f"{item['repo']} {tag} 补传成功")
+                    report.append(f"补传成功：{item['label']} {tag}")
+                else:
+                    entry["attempts"] = attempts + 1
+                    remain.append(entry)
+            except Exception as exc:  # noqa: BLE001
+                entry["attempts"] = attempts + 1
+                remain.append(entry)
+                self._log(f"{item['repo']} {tag} 补传出错: {exc}")
+        fresh = self._load_state()
+        fresh["pending_assets"] = remain
+        self._save_state(fresh)
+        return report
 
     async def _fetch_folders(
         self, group_id: int, timeout: float = 25.0, force: bool = False
@@ -550,17 +631,24 @@ class StreamReleaseMonitor(Star):
         self, client: httpx.AsyncClient, repo: str, tag: str
     ) -> list[dict[str, str]]:
         url = f"https://github.com/{repo}/releases/expanded_assets/{urllib.parse.quote(tag, safe='')}"
-        resp = await client.get(url)
-        resp.raise_for_status()
         assets: list[dict[str, str]] = []
-        seen: set[str] = set()
-        for m in re.finditer(r'href="(/[^"]*?/releases/download/[^"]+)"', resp.text):
-            href = html_lib.unescape(m.group(1))
-            name = urllib.parse.unquote(href.rsplit("/", 1)[-1])
-            if not name or name in seen:
-                continue
-            seen.add(name)
-            assets.append({"name": name, "url": "https://github.com" + href})
+        # 刚发布的 Release 资产可能还没挂上去，重试几次再判定为空
+        for attempt in range(3):
+            resp = await client.get(url)
+            resp.raise_for_status()
+            assets = []
+            seen: set[str] = set()
+            for m in re.finditer(r'href="(/[^"]*?/releases/download/[^"]+)"', resp.text):
+                href = html_lib.unescape(m.group(1))
+                name = urllib.parse.unquote(href.rsplit("/", 1)[-1])
+                if not name or name in seen:
+                    continue
+                seen.add(name)
+                assets.append({"name": name, "url": "https://github.com" + href})
+            if assets:
+                break
+            if attempt < 2:
+                await asyncio.sleep(3)
         return assets
 
     async def _remote_size(self, client: httpx.AsyncClient, url: str) -> int:
@@ -886,6 +974,7 @@ class StreamReleaseMonitor(Star):
             ("folders", self.page_folders, ["GET"], "串流监控：群文件文件夹列表"),
             ("test/notify", self.page_test_notify, ["POST"], "串流监控：测试通知"),
             ("test/upload", self.page_test_upload, ["POST"], "串流监控：测试上传"),
+            ("retry", self.page_retry_pending, ["POST"], "串流监控：立即重试补传"),
         )
         for endpoint, handler, methods, desc in apis:
             try:
@@ -1151,6 +1240,18 @@ class StreamReleaseMonitor(Star):
                 except Exception as exc:  # noqa: BLE001
                     results.append(f"{label} {target['kind']}：出错 {exc}")
         return json_response({"uploaded": uploaded, "results": results})
+
+    async def page_retry_pending(self):
+        try:
+            async with httpx.AsyncClient(
+                timeout=30.0, follow_redirects=True,
+                headers={"User-Agent": "astrbot-stream-release-monitor/1.7"},
+            ) as client:
+                report = await self._process_pending_uploads(client)
+            pending = self._load_state().get("pending_assets") or []
+            return json_response({"results": report, "pending": len(pending)})
+        except Exception as exc:  # noqa: BLE001
+            return error_response(f"重试补传失败：{exc}")
 
     async def page_log(self):
         try:
