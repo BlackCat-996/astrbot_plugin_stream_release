@@ -34,7 +34,7 @@ from astrbot.core.message.message_event_result import MessageChain
 from astrbot.core.platform.message_session import MessageSession
 
 PLUGIN_NAME = "astrbot_plugin_stream_release"
-PLUGIN_VERSION = "v1.7.4"
+PLUGIN_VERSION = "v1.7.5"
 
 REPOS: list[dict[str, Any]] = [
     {
@@ -304,12 +304,13 @@ class StreamReleaseMonitor(Star):
                 except Exception as exc:  # noqa: BLE001
                     self._log(f"处理待补传失败: {exc}")
 
+            # 重新读取磁盘状态再落盘：处理待补传/解析文件夹期间可能已更新 pending_assets、folders，
+            # 直接用循环开始时加载的旧 state 保存会把它们覆盖回去（会导致同一版本被反复补传）。
+            fresh = self._load_state()
             if baseline_mode_change:
-                state["mode"] = mode_now
-                changed = True
-            if changed:
-                state["repos"] = repos_state
-            self._save_state(state, touch_check=True)
+                fresh["mode"] = mode_now
+            fresh["repos"] = repos_state
+            self._save_state(fresh, touch_check=True)
             return report
 
     async def _check_stable_only(
