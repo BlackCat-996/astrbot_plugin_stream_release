@@ -34,7 +34,7 @@ from astrbot.core.message.message_event_result import MessageChain
 from astrbot.core.platform.message_session import MessageSession
 
 PLUGIN_NAME = "astrbot_plugin_stream_release"
-PLUGIN_VERSION = "v1.7.5"
+PLUGIN_VERSION = "v1.7.6"
 
 REPOS: list[dict[str, Any]] = [
     {
@@ -331,6 +331,12 @@ class StreamReleaseMonitor(Star):
             return tag, [f"{label}: 建立基线 {tag}"]
         if known == tag:
             return tag, [f"{label}: 无新版本（{tag}）"]
+        try:
+            if self._tag_key(tag) < self._tag_key(known):
+                self._log(f"{repo} 检测到版本回退/取消发布：最新 {tag} 早于已记录 {known}，忽略")
+                return known, [f"{label}: 检测到 {tag} 早于已记录的 {known}，忽略（可能是取消发布）"]
+        except Exception:  # noqa: BLE001
+            pass
         published, notes = await self._release_notes(client, repo, tag)
         bullets = await self._summarize(label, tag, notes)
         base_text = self._format_message(label, tag, url, published, bullets, prerelease=False)
@@ -357,6 +363,12 @@ class StreamReleaseMonitor(Star):
         if known is None or mode_changed:
             self._log(f"{repo} 与预发布版一起跟踪，基线设为 {newest}（不补发历史版本）")
             return newest, [f"{label}: 建立基线 {newest}（正式版+预发布版）"]
+        try:
+            if self._tag_key(newest) < self._tag_key(known):
+                self._log(f"{repo} 检测到版本回退/取消发布：feed 最新 {newest} 早于已记录 {known}，忽略")
+                return known, [f"{label}: 检测到 {newest} 早于已记录的 {known}，忽略（可能是取消发布）"]
+        except Exception:  # noqa: BLE001
+            pass
         idx = next((i for i, e in enumerate(entries) if e["tag"] == known), None)
         if idx is None:
             self._log(f"{repo} 上次记录的 {known} 已不在 feed 前 10 条里，只推送最新一条")
@@ -469,6 +481,7 @@ class StreamReleaseMonitor(Star):
                 file_id = (resp or {}).get("file_id") if isinstance(resp, dict) else None
                 self._log(f"{repo} {tag} 安装包已上传：{final_name}（file_id={file_id}）")
                 lines.append(f"📦 安装包已上传群文件「{folder_name}」：{final_name}")
+                self._remove_pending(item, tag)
             except Exception as exc:  # noqa: BLE001
                 self._log(f"{repo} {tag} 安装包上传失败: {exc}")
                 lines.append(f"⚠️ 安装包上传失败：{exc}")
@@ -481,6 +494,21 @@ class StreamReleaseMonitor(Star):
         except Exception as exc:  # noqa: BLE001
             self._log(f"{repo} {tag} 安装包处理失败: {exc}")
             return [f"⚠️ 安装包处理失败：{exc}"]
+
+    def _remove_pending(self, item: dict[str, Any], tag: str) -> None:
+        """上传成功后清掉对应的待补传条目，避免同一版本被重复补传。"""
+        state = self._load_state()
+        pending = state.get("pending_assets")
+        if not isinstance(pending, list) or not pending:
+            return
+        remain = [
+            entry for entry in pending
+            if not (isinstance(entry, dict) and entry.get("repo") == item["repo"] and entry.get("tag") == tag)
+        ]
+        if len(remain) != len(pending):
+            state["pending_assets"] = remain
+            self._save_state(state)
+            self._log(f"{item['repo']} {tag} 已上传成功，从待补传列表移除")
 
     def _queue_pending(
         self, item: dict[str, Any], tag: str, release_url: str, prerelease: bool
@@ -620,6 +648,12 @@ class StreamReleaseMonitor(Star):
             self._log(f"使用配置的 fallback id：{fallback_id}")
             return fallback_id, name
         return "", name
+
+    @staticmethod
+    def _tag_key(tag: str) -> tuple[int, ...]:
+        """把 tag 里的数字段抽出来用于比较，判断是否发生"版本回退/取消发布"。"""
+        nums = re.findall(r"\d+", str(tag or ""))
+        return tuple(int(n) for n in nums[:6])
 
     @staticmethod
     def _version_of(repo: str, tag: str) -> str:
